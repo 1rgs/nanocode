@@ -37,8 +37,29 @@ export MODEL="openai/gpt-5.2"
 python nanocode.py
 ```
 
+### OpenAI-compatible providers
+
+Use any OpenAI-compatible API (DeepSeek, Groq, Together, Ollama, etc.):
+
+```bash
+# DeepSeek (default base URL)
+export OPENAI_API_KEY="your-deepseek-key"
+python nanocode.py
+```
+
+```bash
+# Custom provider (e.g. Groq, local Ollama, etc.)
+export OPENAI_API_KEY="your-key"
+export OPENAI_BASE_URL="https://api.groq.com/openai"
+export MODEL="llama-3.3-70b-versatile"
+python nanocode.py
+```
+
+Use `/models` to list available models from the provider.
+
 ## Commands
 
+- `/models` - List available models from provider
 - `/c` - Clear conversation
 - `/q` or `exit` - Quit
 
