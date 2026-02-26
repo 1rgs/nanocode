@@ -3,9 +3,53 @@
 
 import glob as globlib, json, os, re, subprocess, urllib.request
 
+# --- Provider detection ---
+PROVIDER = os.environ.get("NANOCODE_PROVIDER", "").lower()
 OPENROUTER_KEY = os.environ.get("OPENROUTER_API_KEY")
-API_URL = "https://openrouter.ai/api/v1/messages" if OPENROUTER_KEY else "https://api.anthropic.com/v1/messages"
-MODEL = os.environ.get("MODEL", "anthropic/claude-opus-4.5" if OPENROUTER_KEY else "claude-opus-4-5")
+OPENAI_KEY = os.environ.get("OPENAI_API_KEY")
+OPENAI_BASE = os.environ.get("OPENAI_BASE_URL", "https://api.deepseek.com").rstrip("/")
+
+
+# Explicit provider via NANOCODE_PROVIDER, otherwise auto-detect from available keys
+def _detect_provider():
+    if PROVIDER in ("openrouter", "or"):
+        return "openrouter"
+    if PROVIDER in ("openai", "deepseek", "groq", "together", "ollama"):
+        return "openai"
+    if PROVIDER in ("anthropic", "claude"):
+        return "anthropic"
+    # Auto-detect: first key found wins
+    if OPENROUTER_KEY:
+        return "openrouter"
+    if OPENAI_KEY:
+        return "openai"
+    return "anthropic"
+
+
+_provider = _detect_provider()
+
+if _provider == "openrouter":
+    API_URL = "https://openrouter.ai/api/v1/messages"
+    API_FORMAT = "anthropic"
+    API_KEY = OPENROUTER_KEY or ""
+    DEFAULT_MODEL = "anthropic/claude-opus-4.5"
+    PROVIDER_NAME = "OpenRouter"
+elif _provider == "openai":
+    API_URL = OPENAI_BASE + (
+        "/chat/completions" if OPENAI_BASE.endswith("/v1") else "/v1/chat/completions"
+    )
+    API_FORMAT = "openai"
+    API_KEY = OPENAI_KEY or ""
+    DEFAULT_MODEL = "deepseek-chat"
+    PROVIDER_NAME = "OpenAI-compat"
+else:
+    API_URL = "https://api.anthropic.com/v1/messages"
+    API_FORMAT = "anthropic"
+    API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
+    DEFAULT_MODEL = "claude-opus-4-5"
+    PROVIDER_NAME = "Anthropic"
+
+MODEL = os.environ.get("MODEL", DEFAULT_MODEL)
 
 # ANSI colors
 RESET, BOLD, DIM = "\033[0m", "\033[1m", "\033[2m"
@@ -77,9 +121,11 @@ def grep(args):
 
 def bash(args):
     proc = subprocess.Popen(
-        args["cmd"], shell=True,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True
+        args["cmd"],
+        shell=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
     )
     output_lines = []
     try:
@@ -167,26 +213,143 @@ def make_schema():
     return result
 
 
-def call_api(messages, system_prompt):
-    request = urllib.request.Request(
-        API_URL,
-        data=json.dumps(
-            {
-                "model": MODEL,
-                "max_tokens": 8192,
-                "system": system_prompt,
-                "messages": messages,
-                "tools": make_schema(),
+def make_openai_schema():
+    """Convert tools to OpenAI function-calling format."""
+    result = []
+    for name, (description, params, _fn) in TOOLS.items():
+        properties = {}
+        required = []
+        for param_name, param_type in params.items():
+            is_optional = param_type.endswith("?")
+            base_type = param_type.rstrip("?")
+            properties[param_name] = {
+                "type": "integer" if base_type == "number" else base_type
             }
-        ).encode(),
-        headers={
+            if not is_optional:
+                required.append(param_name)
+        result.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": description,
+                    "parameters": {
+                        "type": "object",
+                        "properties": properties,
+                        "required": required,
+                    },
+                },
+            }
+        )
+    return result
+
+
+def to_openai_messages(messages, system_prompt):
+    """Convert Anthropic-style messages to OpenAI format."""
+    oai_messages = [{"role": "system", "content": system_prompt}]
+    for msg in messages:
+        role = msg["role"]
+        content = msg["content"]
+
+        if isinstance(content, str):
+            oai_messages.append({"role": role, "content": content})
+        elif isinstance(content, list):
+            # Assistant message with tool_use blocks
+            if role == "assistant":
+                text_parts = [b["text"] for b in content if b.get("type") == "text"]
+                tool_calls = []
+                for b in content:
+                    if b.get("type") == "tool_use":
+                        tool_calls.append(
+                            {
+                                "id": b["id"],
+                                "type": "function",
+                                "function": {
+                                    "name": b["name"],
+                                    "arguments": json.dumps(b["input"]),
+                                },
+                            }
+                        )
+                m = {"role": "assistant", "content": "\n".join(text_parts) or None}
+                if tool_calls:
+                    m["tool_calls"] = tool_calls
+                oai_messages.append(m)
+
+            # User message with tool_result blocks
+            elif role == "user":
+                for b in content:
+                    if b.get("type") == "tool_result":
+                        oai_messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": b["tool_use_id"],
+                                "content": b["content"],
+                            }
+                        )
+    return oai_messages
+
+
+def from_openai_response(data):
+    """Convert OpenAI response to Anthropic-style content blocks."""
+    choice = data["choices"][0]
+    msg = choice["message"]
+    content_blocks = []
+
+    if msg.get("content"):
+        content_blocks.append({"type": "text", "text": msg["content"]})
+
+    for tc in msg.get("tool_calls") or []:
+        content_blocks.append(
+            {
+                "type": "tool_use",
+                "id": tc["id"],
+                "name": tc["function"]["name"],
+                "input": json.loads(tc["function"]["arguments"]),
+            }
+        )
+
+    return {"content": content_blocks}
+
+
+def call_api(messages, system_prompt):
+    if API_FORMAT == "openai":
+        body = {
+            "model": MODEL,
+            "max_tokens": 8192,
+            "messages": to_openai_messages(messages, system_prompt),
+            "tools": make_openai_schema(),
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {API_KEY}",
+        }
+    else:
+        body = {
+            "model": MODEL,
+            "max_tokens": 8192,
+            "system": system_prompt,
+            "messages": messages,
+            "tools": make_schema(),
+        }
+        headers = {
             "Content-Type": "application/json",
             "anthropic-version": "2023-06-01",
-            **({"Authorization": f"Bearer {OPENROUTER_KEY}"} if OPENROUTER_KEY else {"x-api-key": os.environ.get("ANTHROPIC_API_KEY", "")}),
-        },
+            **(
+                {"Authorization": f"Bearer {API_KEY}"}
+                if _provider == "openrouter"
+                else {"x-api-key": API_KEY}
+            ),
+        }
+
+    request = urllib.request.Request(
+        API_URL, data=json.dumps(body).encode(), headers=headers
     )
     response = urllib.request.urlopen(request)
-    return json.loads(response.read())
+    data = json.loads(response.read())
+
+    if API_FORMAT == "openai":
+        return from_openai_response(data)
+    return data
 
 
 def separator():
@@ -197,8 +360,40 @@ def render_markdown(text):
     return re.sub(r"\*\*(.+?)\*\*", f"{BOLD}\\1{RESET}", text)
 
 
+def list_models():
+    """Query the provider's /v1/models endpoint and list available models."""
+    if _provider == "anthropic":
+        print(f"  {DIM}Model listing not supported for Anthropic direct API.{RESET}")
+        print(
+            f"  {DIM}See: https://docs.anthropic.com/en/docs/about-claude/models{RESET}"
+        )
+        return
+    if _provider == "openrouter":
+        models_url = "https://openrouter.ai/api/v1/models"
+    else:
+        models_url = OPENAI_BASE + (
+            "/models" if OPENAI_BASE.endswith("/v1") else "/v1/models"
+        )
+    auth_header = {"Authorization": f"Bearer {API_KEY}"}
+
+    try:
+        req = urllib.request.Request(models_url, headers=auth_header)
+        resp = urllib.request.urlopen(req)
+        data = json.loads(resp.read())
+        models = sorted(m["id"] for m in data.get("data", []))
+        print(f"\n{BOLD}Available models ({len(models)}):{RESET}")
+        for m in models:
+            marker = f" {GREEN}◀ current{RESET}" if m == MODEL else ""
+            print(f"  {m}{marker}")
+        print(f"\n{DIM}Set MODEL=<id> to use a different model.{RESET}")
+    except Exception as err:
+        print(f"{RED}⏺ Failed to list models: {err}{RESET}")
+
+
 def main():
-    print(f"{BOLD}nanocode{RESET} | {DIM}{MODEL} ({'OpenRouter' if OPENROUTER_KEY else 'Anthropic'}) | {os.getcwd()}{RESET}\n")
+    print(
+        f"{BOLD}nanocode{RESET} | {DIM}{MODEL} ({PROVIDER_NAME}) | {os.getcwd()}{RESET}\n"
+    )
     messages = []
     system_prompt = f"Concise coding assistant. cwd: {os.getcwd()}"
 
@@ -214,6 +409,9 @@ def main():
             if user_input == "/c":
                 messages = []
                 print(f"{GREEN}⏺ Cleared conversation{RESET}")
+                continue
+            if user_input == "/models":
+                list_models()
                 continue
 
             messages.append({"role": "user", "content": user_input})
