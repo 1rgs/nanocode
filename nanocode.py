@@ -22,7 +22,7 @@ BLUE, CYAN, GREEN, YELLOW, RED = (
 
 
 def read(args):
-    lines = open(args["path"]).readlines()
+    lines = open(args["path"], encoding="utf-8", errors="replace").readlines()
     offset = args.get("offset", 0)
     limit = args.get("limit", len(lines))
     selected = lines[offset : offset + limit]
@@ -30,13 +30,13 @@ def read(args):
 
 
 def write(args):
-    with open(args["path"], "w") as f:
+    with open(args["path"], "w", encoding="utf-8") as f:
         f.write(args["content"])
     return "ok"
 
 
 def edit(args):
-    text = open(args["path"]).read()
+    text = open(args["path"], encoding="utf-8", errors="replace").read()
     old, new = args["old"], args["new"]
     if old not in text:
         return "error: old_string not found"
@@ -46,7 +46,7 @@ def edit(args):
     replacement = (
         text.replace(old, new) if args.get("all") else text.replace(old, new, 1)
     )
-    with open(args["path"], "w") as f:
+    with open(args["path"], "w", encoding="utf-8") as f:
         f.write(replacement)
     return "ok"
 
@@ -67,7 +67,7 @@ def grep(args):
     hits = []
     for filepath in globlib.glob(args.get("path", ".") + "/**", recursive=True):
         try:
-            for line_num, line in enumerate(open(filepath), 1):
+            for line_num, line in enumerate(open(filepath, encoding="utf-8", errors="replace"), 1):
                 if pattern.search(line):
                     hits.append(f"{filepath}:{line_num}:{line.rstrip()}")
         except Exception:
