@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """nanocode - minimal claude code alternative"""
 
-import glob as globlib, json, os, re, subprocess, urllib.request
+import glob as globlib, json, os, re, signal, subprocess, threading, urllib.request
 
 OPENROUTER_KEY = os.environ.get("OPENROUTER_API_KEY")
 API_URL = "https://openrouter.ai/api/v1/messages" if OPENROUTER_KEY else "https://api.anthropic.com/v1/messages"
@@ -79,9 +79,25 @@ def bash(args):
     proc = subprocess.Popen(
         args["cmd"], shell=True,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True
+        text=True,
+        start_new_session=(os.name == "posix"),
     )
     output_lines = []
+    timed_out = False
+
+    def kill_on_timeout():
+        nonlocal timed_out
+        timed_out = True
+        try:
+            if os.name == "posix":
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except ProcessLookupError:
+            pass
+
+    timer = threading.Timer(30, kill_on_timeout)
+    timer.start()
     try:
         while True:
             line = proc.stdout.readline()
@@ -90,9 +106,10 @@ def bash(args):
             if line:
                 print(f"  {DIM}│ {line.rstrip()}{RESET}", flush=True)
                 output_lines.append(line)
-        proc.wait(timeout=30)
-    except subprocess.TimeoutExpired:
-        proc.kill()
+        proc.wait()
+    finally:
+        timer.cancel()
+    if timed_out:
         output_lines.append("\n(timed out after 30s)")
     return "".join(output_lines).strip() or "(empty)"
 
@@ -231,7 +248,7 @@ def main():
                     if block["type"] == "tool_use":
                         tool_name = block["name"]
                         tool_args = block["input"]
-                        arg_preview = str(list(tool_args.values())[0])[:50]
+                        arg_preview = str(next(iter(tool_args.values()), ""))[:50]
                         print(
                             f"\n{GREEN}⏺ {tool_name.capitalize()}{RESET}({DIM}{arg_preview}{RESET})"
                         )
